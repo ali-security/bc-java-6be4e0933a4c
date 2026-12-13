@@ -1,6 +1,8 @@
 package org.bouncycastle.pkcs.jcajce;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.security.AlgorithmParameters;
 import java.security.Provider;
 
@@ -41,6 +43,7 @@ import org.bouncycastle.operator.InputDecryptor;
 import org.bouncycastle.operator.InputDecryptorProvider;
 import org.bouncycastle.operator.OperatorCreationException;
 import org.bouncycastle.operator.SecretKeySizeProvider;
+import org.bouncycastle.util.Properties;
 
 public class JcePKCSPBEInputDecryptorProviderBuilder
 {
@@ -121,6 +124,10 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
                         {
                             ScryptParams params = ScryptParams.getInstance(alg.getKeyDerivationFunc().getParameters());
                             AlgorithmIdentifier encScheme = AlgorithmIdentifier.getInstance(alg.getEncryptionScheme());
+
+                            // The KDF cost travels in the unauthenticated container, so bound it
+                            // before deriving the key to cap the memory-exhaustion vector.
+                            checkScryptCost(params);
 
                             SecretKeyFactory keyFact = helper.createSecretKeyFactory("SCRYPT");
 
@@ -224,5 +231,36 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
         }
 
         return false;
+    }
+
+    // The KDF cost parameters of a PBES2-protected key arrive in an unauthenticated container, so
+    // they are bounded before the (memory intensive) derivation to cap a decryption-time DoS.
+    // Upper bound, in bytes, on the scrypt working memory honoured on decryption (default 1 GiB).
+    private static final String PBE_MAX_SCRYPT_MEMORY = "org.bouncycastle.pbe.max_scrypt_memory";
+
+    private static void checkScryptCost(ScryptParams params)
+        throws IOException
+    {
+        BigInteger r = params.getBlockSize();
+        BigInteger p = params.getParallelizationParameter();
+
+        if (r == null || p == null
+            || r.signum() <= 0 || p.signum() <= 0
+            || r.bitLength() > 31 || p.bitLength() > 31)
+        {
+            throw new IOException("invalid scrypt parameters");
+        }
+
+        long blockSize = r.longValue();
+
+        long maxMemory = Properties.asInteger(PBE_MAX_SCRYPT_MEMORY, 1 << 30);
+        // scrypt allocates ~128*r*p bytes (the B array), RFC 7914. The parallelization parameter p
+        // was previously unbounded, so a crafted key with small N and p near the engine's overflow
+        // ceiling (~2e6) allocated hundreds of MB past this budget; p is now held to the budget.
+        long maxCost = maxMemory / (128L * blockSize);
+        if (p.longValue() > maxCost)
+        {
+            throw new IOException("scrypt cost parameters require more than " + maxMemory + " bytes");
+        }
     }
 }
